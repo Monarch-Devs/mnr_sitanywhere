@@ -1,12 +1,12 @@
 fx_version 'cerulean'
 game 'gta5'
-lua54 'yes'
 
 name 'mnr_sitanywhere'
 description 'Optimized SitAnywhere script'
 author 'IlMelons'
 version '1.2.0'
-repository 'https://github.com/Monarch-Development/mnr_sitanywhere'
+repository 'https://github.com/Monarch-Devs/mnr_sitanywhere'
+checker 'https://raw.githubusercontent.com/Monarch-Devs/mnr_sitanywhere/refs/heads/main/version.json'
 
 ox_lib 'locale'
 

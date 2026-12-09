@@ -1,0 +1,214 @@
+name: versioning
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  MONARCH_TYPE: nrm           # nrm | nui | bke
+  MONARCH_OUT_DIR: ""
+  BUILD_TIMEOUT_MINUTES: "4"
+
+jobs:
+  release:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        if: env.MONARCH_TYPE != 'nrm'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download monarch-versioning
+        env:
+          GH_TOKEN: ${{ secrets.MONARCH_VERSIONING }}
+        run: |
+          gh release download --repo "Monarch-Devs/monarch-versioning" \
+            --pattern monarch-versioning-linux-x64 \
+            --output "$RUNNER_TEMP/monarch-versioning" --clobber
+          chmod +x "$RUNNER_TEMP/monarch-versioning"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          BIN="${RUNNER_TEMP}/monarch-versioning"
+          BRANCH="${GITHUB_REF_NAME:-main}"
+          BOT=(-c user.name='github-actions[bot]' -c user.email='github-actions[bot]@users.noreply.github.com')
+
+          prev_bump="$(git log --grep='^chore(bump):' --format='%H' -n 1 || true)"
+          last_tag="$(git tag --list 'v*' --sort=-v:refname | head -n 1 || true)"
+
+          plan_args=()
+          if [ -z "${prev_bump}" ] && [ -z "${last_tag}" ]; then
+            plan_args=(--initial)
+          else
+            current="$(grep -oP "(?<=^version ')[0-9]+\.[0-9]+\.[0-9]+(?=')" fxmanifest.lua || true)"
+            if [ -z "${current}" ]; then
+              echo "::error::Could not parse version from fxmanifest.lua (expected: version 'X.Y.Z')"
+              exit 1
+            fi
+            from="${prev_bump:-${last_tag:-$(git rev-list --max-parents=0 HEAD)}}"
+            plan_args=(--from "${from}" --current-version "${current}")
+          fi
+          if [ -n "${MONARCH_OUT_DIR:-}" ]; then
+            plan_args+=(--out-dir "${MONARCH_OUT_DIR}")
+          fi
+
+          plan="${RUNNER_TEMP}/plan.json"
+          "${BIN}" "--monarch-${MONARCH_TYPE}" "${plan_args[@]}" > "${plan}" || {
+            echo "::error::monarch-versioning failed (see message above)"
+            exit 1
+          }
+
+          bump="$(jq -r .bump "${plan}")"
+          version="$(jq -r .version "${plan}")"
+          should_tag="$(jq -r .shouldTag "${plan}")"
+          package_dir="$(jq -r '.packageDir // empty' "${plan}")"
+          output_dir="$(jq -r '.outputDir // empty' "${plan}")"
+
+          summary() { echo "$1" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
+
+          if [ "${bump}" = "none" ]; then
+            summary "No qualifying commits (feat/fix/perf) since the last bump. Nothing to do."
+            exit 0
+          fi
+
+          cr=""
+          grep -q $'\r' fxmanifest.lua && cr=$'\r'
+          if grep -q "^version '" fxmanifest.lua; then
+            sed -i -E "s/^version '[^']*'/version '${version}'/" fxmanifest.lua
+          elif grep -q '^fx_version' fxmanifest.lua; then
+            sed -i "/^fx_version/a version '${version}'${cr}" fxmanifest.lua
+          else
+            sed -i "1i version '${version}'${cr}" fxmanifest.lua
+          fi
+          grep -q "^version '${version}'" fxmanifest.lua || {
+            echo "::error::Failed to update fxmanifest.lua with new version"
+            exit 1
+          }
+          staged=(fxmanifest.lua)
+
+          if [ -n "${package_dir}" ]; then
+            pkg="$(jq -r '.versionFiles[1]' "${plan}")"
+            if grep -qE '^[[:space:]]*"version"[[:space:]]*:' "${pkg}"; then
+              sed -i -E '0,/^([[:space:]]*"version"[[:space:]]*:[[:space:]]*)"[^"]*"/s//\1"'"${version}"'"/' "${pkg}"
+            else
+              (cd "${package_dir}" && npm pkg set "version=${version}")
+            fi
+            grep -qE "\"version\"[[:space:]]*:[[:space:]]*\"${version}\"" "${pkg}" || {
+              echo "::error::Failed to update ${pkg} with new version"
+              exit 1
+            }
+            staged+=("${pkg}")
+          fi
+
+          if [ "${should_tag}" = "true" ]; then
+            if [ -f version.json ]; then
+              jq --indent 4 --arg v "${version}" '.version = $v' version.json > "${RUNNER_TEMP}/version.json"
+              mv "${RUNNER_TEMP}/version.json" version.json
+            else
+              printf '{\n    "version": "%s"\n}\n' "${version}" > version.json
+            fi
+            staged+=(version.json)
+          fi
+
+          git add -- "${staged[@]}"
+          git "${BOT[@]}" commit --allow-empty -q -m "chore(bump): v${version} (${bump}) [skip ci]"
+
+          if [ "${should_tag}" != "true" ]; then
+            [ "${DRY_RUN:-false}" = "true" ] || git push origin "HEAD:refs/heads/${BRANCH}"
+            summary "Bump: **${bump}** -> **${version}**. No tag/release (patch-only fix/perf)."
+            exit 0
+          fi
+
+          if [ -n "${package_dir}" ]; then
+            limit="${BUILD_TIMEOUT_MINUTES:-6}m"
+            limited() { timeout -k 5 "${limit}" "$@"; }
+
+            echo "::group::install + build (${package_dir}/package.json, limit ${limit})"
+            (
+              cd "${package_dir}"
+              if [ -f pnpm-lock.yaml ]; then
+                limited corepack pnpm install --frozen-lockfile
+                limited corepack pnpm run build
+              elif [ -f yarn.lock ]; then
+                if [ -f .yarnrc.yml ]; then limited corepack yarn install --immutable; else limited corepack yarn install --frozen-lockfile; fi
+                limited corepack yarn run build
+              elif [ -f package-lock.json ]; then
+                limited npm ci --no-audit --no-fund
+                limited npm run build
+              else
+                limited npm install --no-audit --no-fund
+                limited npm run build
+              fi
+            ) || {
+              echo "::error::Build failed or exceeded ${limit}"
+              exit 1
+            }
+            echo "::endgroup::"
+
+            if [ ! -d "${output_dir}" ]; then
+              echo "::error::Build finished but output folder '${output_dir}' does not exist (use MONARCH_OUT_DIR)"
+              exit 1
+            fi
+          fi
+
+          resource="$(grep -oP "(?<=^name ')[^']+(?=')" fxmanifest.lua || true)"
+          resource="${resource:-${GITHUB_REPOSITORY#*/}}"
+          stage="$(mktemp -d)"
+          root="${stage}/${resource}"
+          mkdir -p "${root}"
+
+          git archive --format=tar HEAD | tar -x -C "${root}"
+          if [ -n "${output_dir}" ]; then
+            mkdir -p "${root}/${output_dir}"
+            cp -a "${output_dir}/." "${root}/${output_dir}/"
+          fi
+
+          (
+            cd "${root}"
+            git init -q .
+            excludes=(--exclude=/.releaseignore)
+            [ -f .releaseignore ] && excludes+=(--exclude-from=.releaseignore)
+            git -c core.quotePath=false ls-files --others "${excludes[@]}"
+          ) | sed "s|^|${resource}/|" > "${stage}/files.txt"
+
+          if [ ! -s "${stage}/files.txt" ]; then
+            echo "::error::Nothing left to package after applying .releaseignore"
+            exit 1
+          fi
+
+          zip_path="${stage}/${resource}.zip"
+          (cd "${stage}" && zip -q -X "${zip_path}" -@ < files.txt)
+          jq -r .changelog "${plan}" > "${stage}/changelog.txt"
+          cat "${stage}/changelog.txt"
+          echo "Archive: $(basename "${zip_path}") ($(wc -l < "${stage}/files.txt") files)"
+
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            summary "Dry run: would release v${version}. Archive: ${zip_path}"
+            exit 0
+          fi
+
+          tag="v${version}"
+          git "${BOT[@]}" tag -a "${tag}" -m "${tag}"
+          git push --atomic origin "HEAD:refs/heads/${BRANCH}" "refs/tags/${tag}"
+          gh release create "${tag}" "${zip_path}" --title "${tag}" --notes-file "${stage}/changelog.txt"
+
+          summary "Bump: **${bump}** -> **${version}**. Release **${tag}** created."

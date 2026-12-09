@@ -10,9 +10,8 @@ Optimized and simple resource that makes benches and chairs interactable
 - Multi-seat feature to support more players sitting in a model
 - Player animation done with scenario (no bugs like anims)
 
-## Presets
-- [Presets](https://github.com/Monarch-Devs/monarch_presets)
-
 ## Links
 - [Discord](https://discord.gg/WKtk65yBC6)
-- [Docs](https://monarch-devs.com/docs/monarch-resources/mnr_sitanywhere)
+- [Presets](https://github.com/Monarch-Devs/monarch_presets)
+- [Documentation](https://monarch-devs.com/docs/mnr_sitanywhere)
+- [Repository](https://github.com/Monarch-Devs/mnr_sitanywhere)

@@ -1,0 +1,6 @@
+.git
+.github
+.gitignore
+.gitattributes
+.releaseignore
+version.json
